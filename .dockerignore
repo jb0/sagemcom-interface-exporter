@@ -1,0 +1,15 @@
+.git/
+.gitignore
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.env
+.env.*
+test_exporter.py
+README.md
+Dockerfile
+.dockerignore
