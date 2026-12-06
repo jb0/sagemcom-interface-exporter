@@ -17,6 +17,8 @@ from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, REGIS
 from sagemcom_api.client import SagemcomClient
 from sagemcom_api.const import DEFAULT_TIMEOUT, DEFAULT_USER_AGENT
 from sagemcom_api.enums import ApiMode, EncryptionMethod
+from sagemcom_api.exceptions import UnknownPathException
+from sagemcom_api.models import DeviceInfo
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
@@ -29,12 +31,41 @@ SAGEMCOM_NS = [{"name": "gtw", "uri": "http://sagemcom.com/gateway-data"}]
 DEFAULT_INTERFACE_TYPES = ("Ethernet", "Optical")
 
 
+class InterfaceMeta(TypedDict):
+    xpath: str
+    up: int | None
+    current_bit_rate_mbps: int | None
+    max_bit_rate_mbps: int | None
+
+
 class InterfaceStats(TypedDict):
     interface: str
     bytes_recv: int
     bytes_sent: int
     packets_recv: int
     packets_sent: int
+    errors_recv: int | None
+    errors_sent: int | None
+    discards_recv: int | None
+    discards_sent: int | None
+    up: int | None
+    current_bit_rate_mbps: int | None
+    max_bit_rate_mbps: int | None
+
+
+class ScrapeResult(TypedDict):
+    device_info: DeviceInfo | None
+    interfaces: list[InterfaceStats]
+
+
+def _parse_optional_nonneg_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 0 else None
 
 
 def _parse_bool_env(value: str | None, default: bool) -> bool:
@@ -69,8 +100,8 @@ def _parse_interface_types(value: str) -> tuple[str, ...]:
 
 async def _discover_interfaces(
     client: SagemcomClient, iface_type: str
-) -> dict[str, str]:
-    """Discover interfaces under Device/<iface_type>/Interfaces."""
+) -> dict[str, InterfaceMeta]:
+    """Discover interfaces and link metadata under Device/<iface_type>/Interfaces."""
     try:
         raw_interfaces = await client.get_value_by_xpath(
             f"Device/{iface_type}/Interfaces",
@@ -93,7 +124,7 @@ async def _discover_interfaces(
     if not isinstance(raw_interfaces, list):
         return {}
 
-    interfaces: dict[str, str] = {}
+    interfaces: dict[str, InterfaceMeta] = {}
     for interface in raw_interfaces:
         if not isinstance(interface, dict):
             continue
@@ -103,9 +134,20 @@ async def _discover_interfaces(
             if_name = interface.get("name") or interface.get("alias")
         uid = interface.get("uid")
         if if_name and uid is not None:
-            interfaces[str(if_name)] = (
-                f"Device/{iface_type}/Interfaces/Interface[@uid='{uid}']/Stats"
-            )
+            raw_status = interface.get("status")
+            up: int | None = None
+            if raw_status is not None:
+                up = 1 if str(raw_status).strip().lower() == "up" else 0
+            interfaces[str(if_name)] = {
+                "xpath": f"Device/{iface_type}/Interfaces/Interface[@uid='{uid}']/Stats",
+                "up": up,
+                "current_bit_rate_mbps": _parse_optional_nonneg_int(
+                    interface.get("current_bit_rate")
+                ),
+                "max_bit_rate_mbps": _parse_optional_nonneg_int(
+                    interface.get("max_bit_rate")
+                ),
+            }
     return interfaces
 
 
@@ -169,16 +211,22 @@ class SagemcomCollector:
             self._http_session = None
             raise
 
-    async def _poll_once(self, client: SagemcomClient) -> list[InterfaceStats]:
-        interfaces: dict[str, str] = {}
+    async def _poll_once(self, client: SagemcomClient) -> ScrapeResult:
+        try:
+            device_info: DeviceInfo | None = await client.get_device_info()
+        except UnknownPathException:
+            device_info = None
+
+        interfaces: dict[str, InterfaceMeta] = {}
         for iface_type in self.interface_types:
             interfaces.update(await _discover_interfaces(client, iface_type))
 
         if not interfaces:
-            return []
+            return {"device_info": device_info, "interfaces": []}
 
+        xpaths = {if_name: meta["xpath"] for if_name, meta in interfaces.items()}
         stats_by_iface = await client.get_values_by_xpaths(
-            interfaces,
+            xpaths,
             options={"nss": SAGEMCOM_NS},
             ignore_unknown_paths=True,
         )
@@ -190,6 +238,7 @@ class SagemcomCollector:
             stats = payload.get("stats", payload)
             if not isinstance(stats, dict):
                 continue
+            meta = interfaces[if_name]
             results.append(
                 {
                     "interface": if_name,
@@ -197,11 +246,22 @@ class SagemcomCollector:
                     "bytes_sent": int(stats["bytes_sent"]),
                     "packets_recv": int(stats["packets_received"]),
                     "packets_sent": int(stats["packets_sent"]),
+                    "errors_recv": _parse_optional_nonneg_int(stats.get("errors_received")),
+                    "errors_sent": _parse_optional_nonneg_int(stats.get("errors_sent")),
+                    "discards_recv": _parse_optional_nonneg_int(
+                        stats.get("discard_packets_received")
+                    ),
+                    "discards_sent": _parse_optional_nonneg_int(
+                        stats.get("discard_packets_sent")
+                    ),
+                    "up": meta["up"],
+                    "current_bit_rate_mbps": meta["current_bit_rate_mbps"],
+                    "max_bit_rate_mbps": meta["max_bit_rate_mbps"],
                 }
             )
-        return results
+        return {"device_info": device_info, "interfaces": results}
 
-    async def _collect_stats_async(self) -> list[InterfaceStats]:
+    async def _collect_stats_async(self) -> ScrapeResult:
         if self._client is None:
             self._client = await self._create_and_login_client()
 
@@ -221,7 +281,7 @@ class SagemcomCollector:
             self._client = await self._create_and_login_client()
             return await self._poll_once(self._client)
 
-    def _collect_stats(self) -> list[InterfaceStats]:
+    def _collect_stats(self) -> ScrapeResult:
         with self._lock:
             return self._loop.run_until_complete(self._collect_stats_async())
 
@@ -251,6 +311,36 @@ class SagemcomCollector:
             "Duration of the Sagemcom router scrape in seconds.",
             labels=["host"],
         )
+        device_uptime = GaugeMetricFamily(
+            "sagemcom_device_uptime_seconds",
+            "Uptime of the Sagemcom router in seconds.",
+            labels=["host"],
+        )
+        device_reboots = CounterMetricFamily(
+            "sagemcom_device_reboots_total",
+            "Total number of Sagemcom router reboots.",
+            labels=["host"],
+        )
+        device_info_metric = GaugeMetricFamily(
+            "sagemcom_device_info",
+            "Metadata about the Sagemcom router.",
+            labels=["host", "model_name", "software_version"],
+        )
+        iface_up = GaugeMetricFamily(
+            "sagemcom_interface_up",
+            "Operational link state of the interface (1 = up, 0 = down).",
+            labels=["host", "interface"],
+        )
+        iface_current_bitrate = GaugeMetricFamily(
+            "sagemcom_interface_current_bit_rate_mbps",
+            "Current negotiated bit rate of the interface in Mbps.",
+            labels=["host", "interface"],
+        )
+        iface_max_bitrate = GaugeMetricFamily(
+            "sagemcom_interface_max_bit_rate_mbps",
+            "Maximum supported bit rate of the interface in Mbps.",
+            labels=["host", "interface"],
+        )
         rx_bytes = CounterMetricFamily(
             "sagemcom_interface_receive_bytes_total",
             "Total bytes received on the interface.",
@@ -271,15 +361,64 @@ class SagemcomCollector:
             "Total packets transmitted on the interface.",
             labels=["host", "interface"],
         )
+        rx_errors = CounterMetricFamily(
+            "sagemcom_interface_receive_errors_total",
+            "Total receive errors on the interface.",
+            labels=["host", "interface"],
+        )
+        tx_errors = CounterMetricFamily(
+            "sagemcom_interface_transmit_errors_total",
+            "Total transmit errors on the interface.",
+            labels=["host", "interface"],
+        )
+        rx_discards = CounterMetricFamily(
+            "sagemcom_interface_receive_discards_total",
+            "Total received packets discarded on the interface.",
+            labels=["host", "interface"],
+        )
+        tx_discards = CounterMetricFamily(
+            "sagemcom_interface_transmit_discards_total",
+            "Total transmitted packets discarded on the interface.",
+            labels=["host", "interface"],
+        )
 
         try:
-            stats = self._collect_stats()
-            for row in stats:
+            scrape_result = self._collect_stats()
+            info = scrape_result["device_info"]
+            if info is not None:
+                if info.up_time is not None:
+                    device_uptime.add_metric([self.host_label], float(info.up_time))
+                if info.reboot_count is not None:
+                    device_reboots.add_metric([self.host_label], int(info.reboot_count))
+                device_info_metric.add_metric(
+                    [
+                        self.host_label,
+                        str(info.model_name or ""),
+                        str(info.software_version or ""),
+                    ],
+                    1,
+                )
+
+            for row in scrape_result["interfaces"]:
                 labels = [self.host_label, row["interface"]]
                 rx_bytes.add_metric(labels, row["bytes_recv"])
                 tx_bytes.add_metric(labels, row["bytes_sent"])
                 rx_packets.add_metric(labels, row["packets_recv"])
                 tx_packets.add_metric(labels, row["packets_sent"])
+                if row["errors_recv"] is not None:
+                    rx_errors.add_metric(labels, row["errors_recv"])
+                if row["errors_sent"] is not None:
+                    tx_errors.add_metric(labels, row["errors_sent"])
+                if row["discards_recv"] is not None:
+                    rx_discards.add_metric(labels, row["discards_recv"])
+                if row["discards_sent"] is not None:
+                    tx_discards.add_metric(labels, row["discards_sent"])
+                if row["up"] is not None:
+                    iface_up.add_metric(labels, row["up"])
+                if row["current_bit_rate_mbps"] is not None:
+                    iface_current_bitrate.add_metric(labels, row["current_bit_rate_mbps"])
+                if row["max_bit_rate_mbps"] is not None:
+                    iface_max_bitrate.add_metric(labels, row["max_bit_rate_mbps"])
             up_metric.add_metric([self.host_label], 1)
         except Exception as exc:
             logger.error("Scrape failed: %s", exc)
@@ -289,10 +428,20 @@ class SagemcomCollector:
 
         yield up_metric
         yield scrape_duration
+        yield device_uptime
+        yield device_reboots
+        yield device_info_metric
+        yield iface_up
+        yield iface_current_bitrate
+        yield iface_max_bitrate
         yield rx_bytes
         yield tx_bytes
         yield rx_packets
         yield tx_packets
+        yield rx_errors
+        yield tx_errors
+        yield rx_discards
+        yield tx_discards
 
 
 def resolve_config(argv: list[str] | None = None) -> dict[str, Any]:
